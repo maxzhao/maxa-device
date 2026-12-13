@@ -6,6 +6,11 @@ use std::{
     sync::Mutex,
 };
 
+mod read_page;
+pub use read_page::read_page_from;
+
+const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
+
 pub struct Files {
     serial: Mutex<()>,
     protected: Vec<PathBuf>,
@@ -125,8 +130,7 @@ fn guarded(path: &Path, write: bool) -> Result<Guarded> {
         _handles: handles,
     })
 }
-fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+fn open_read(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -134,15 +138,19 @@ fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(0x00200000).share_mode(1);
     }
-    let mut handle = opts.open(path)?;
+    let handle = opts.open(path)?;
     if is_link(&handle.metadata()?) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "REPARSE_POINT_DENIED",
         ));
     }
+    Ok(handle)
+}
+fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
     let mut out = Vec::new();
-    handle.read_to_end(&mut out)?;
+    open_read(path)?.read_to_end(&mut out)?;
     Ok(out)
 }
 fn version(path: &Path) -> Result<String> {
@@ -261,10 +269,20 @@ impl Files {
         }
         Ok(Guarded { path: path.into(), _handles: pinned._handles })
     }
-    pub fn read(&self, args: &Value) -> Result<Value> {
+    pub fn read_page(&self, args: &Value) -> Result<Value> {
         let _serial = self.serial.lock().unwrap();
         let p = self.guard(Path::new(text(args, "path")?), false)?;
-        let bytes = match read_bytes(&p.path) {
+        let file = p._handles.last().ok_or("missing file")?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("read_page requires an existing regular file".into());
+        }
+        read_page::from_file(file, args, p.path.starts_with(std::env::temp_dir()))
+    }
+    pub fn read(&self, args: &Value) -> Result<Value> {
+        use std::io::Read;
+        let _serial = self.serial.lock().unwrap();
+        let p = self.guard(Path::new(text(args, "path")?), false)?;
+        let file = match open_read(&p.path) {
             Ok(v) => v,
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
@@ -276,12 +294,17 @@ impl Files {
             }
             Err(e) => return Err(e.to_string()),
         };
-        let content = String::from_utf8(bytes.clone()).map_err(|_| "file is not UTF-8")?;
+        let mut bytes = Vec::new();
+        file.take(MAX_EDIT_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_EDIT_BYTES {
+            return Err("FILE_TOO_LARGE: edit requires at most 16 MiB".into());
+        }
+        let content = String::from_utf8(bytes).map_err(|_| "file is not UTF-8")?;
         if content.contains('\0') {
             return Err("NUL-containing text is unsupported".into());
         }
         Ok(
-            json!({"content":content,"version":digest(&bytes),"path":p.path,"temporary":p.path.starts_with(std::env::temp_dir())}),
+            json!({"content":content,"version":digest(content.as_bytes()),"path":p.path,"temporary":p.path.starts_with(std::env::temp_dir())}),
         )
     }
     pub fn write(&self, args: &Value) -> Result<Value> {

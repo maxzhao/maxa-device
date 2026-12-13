@@ -126,12 +126,15 @@ mod desktop {
         appearance: maxa_device::preferences::Appearance,
         autostart: bool,
         copy_symlinks: bool,
+        phone_storage_write: bool,
         copy_symlinks_error: Option<String>,
     }
     async fn settings_value(state: &DesktopState) -> Result<Settings> {
         let (copy_symlinks, copy_symlinks_error) = state.app.copy_symlinks_status().await;
+        let preferences = state.app.preferences.lock().await.clone();
         Ok(Settings {
-            appearance: state.app.preferences.lock().await.appearance.clone(),
+            appearance: preferences.appearance,
+            phone_storage_write: preferences.phone_storage_write,
             autostart: maxa_device::preferences::autostart::enabled()?,
             copy_symlinks,
             copy_symlinks_error,
@@ -157,6 +160,14 @@ mod desktop {
         enabled: bool,
     ) -> Result<Settings> {
         maxa_device::preferences::autostart::set(enabled)?;
+        settings_value(&state).await
+    }
+    #[tauri::command]
+    async fn device_phone_storage_write(
+        state: tauri::State<'_, DesktopState>,
+        enabled: bool,
+    ) -> Result<Settings> {
+        state.app.set_phone_storage_write(enabled).await?;
         settings_value(&state).await
     }
     #[tauri::command]
@@ -269,6 +280,35 @@ mod desktop {
         state.app.connect_phone(&address).await?;
         state.app.refresh_phones().await?;
         Ok(snapshot(&state).await)
+    }
+    #[tauri::command]
+    async fn device_phone_rename(
+        state: tauri::State<'_, DesktopState>,
+        phone_id: String,
+        alias: String,
+    ) -> Result<DeviceSnapshot> {
+        state.app.rename_phone(&phone_id, &alias).await?;
+        Ok(snapshot(&state).await)
+    }
+    #[tauri::command]
+    async fn device_phone_qr_start(
+        state: tauri::State<'_, DesktopState>,
+    ) -> Result<QrPairStart> {
+        state.app.start_qr_pair().await
+    }
+    #[tauri::command]
+    async fn device_phone_qr_status(
+        state: tauri::State<'_, DesktopState>,
+        session_id: String,
+    ) -> Result<QrPairStatus> {
+        state.app.qr_pair_status(&session_id).await
+    }
+    #[tauri::command]
+    async fn device_phone_qr_cancel(
+        state: tauri::State<'_, DesktopState>,
+        session_id: String,
+    ) -> Result<()> {
+        state.app.cancel_qr_pair(Some(&session_id)).await
     }
     #[tauri::command]
     async fn device_exit(
@@ -456,6 +496,7 @@ mod desktop {
                 device_settings_save,
                 device_autostart,
                 device_copy_symlinks,
+                device_phone_storage_write,
                 device_developer_settings,
                 device_snapshot,
                 device_module,
@@ -467,6 +508,10 @@ mod desktop {
                 device_phone_add,
                 device_phone_pair,
                 device_phone_connect,
+                device_phone_rename,
+                device_phone_qr_start,
+                device_phone_qr_status,
+                device_phone_qr_cancel,
                 device_exit
             ])
             .run(tauri::generate_context!())

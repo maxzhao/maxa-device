@@ -32,12 +32,12 @@ struct PhoneRoute {
     name: String,
     address: String,
 }
-fn mdns_services(text: &str) -> HashMap<String, String> {
+fn mdns_services_by_type(text: &str, service_type: &str) -> HashMap<String, String> {
     text.lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.len() >= 3
-                && fields[1].trim_end_matches('.') == "_adb-tls-connect._tcp"
+                && fields[1].trim_end_matches('.') == service_type
                 && validate_address(fields[2]).is_ok()
             {
                 Some((fields[0].into(), fields[2].into()))
@@ -46,6 +46,12 @@ fn mdns_services(text: &str) -> HashMap<String, String> {
             }
         })
         .collect()
+}
+fn mdns_services(text: &str) -> HashMap<String, String> {
+    mdns_services_by_type(text, "_adb-tls-connect._tcp")
+}
+fn mdns_pairing_services(text: &str) -> HashMap<String, String> {
+    mdns_services_by_type(text, "_adb-tls-pairing._tcp")
 }
 struct Running {
     children: Vec<Child>,
@@ -549,7 +555,7 @@ impl Modules {
             .and_then(|r| r.windows.as_ref())
             .is_some_and(|c| c.event_current(event))
     }
-    fn adb_client(&self) -> adbutils::AdbClient {
+    pub(crate) fn adb_client(&self) -> adbutils::AdbClient {
         crate::mobile::transport::client(self.adb_port)
     }
     #[cfg(not(target_os="android"))]
@@ -629,9 +635,23 @@ impl Modules {
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Err("pair code must be six digits".into());
         }
+        self.pair_phone_with_secret(address, code).await
+    }
+    pub async fn pair_phone_qr(&self, address: &str, password: &str) -> Result<()> {
+        self.ready("mobile").await?;
+        validate_address(address)?;
+        if password.len() < 8
+            || password.len() > 64
+            || !password.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err("invalid QR pairing secret".into());
+        }
+        self.pair_phone_with_secret(address, password).await
+    }
+    async fn pair_phone_with_secret(&self, address: &str, secret: &str) -> Result<()> {
         let out = self
             .adb()
-            .args(["pair", address, code])
+            .args(["pair", address, secret])
             .output()
             .await
             .map_err(|e| e.to_string())?;
@@ -694,7 +714,7 @@ impl Modules {
             .handover(self.adb_port, physical, transport)
             .await
     }
-    async fn mdns(&self) -> Result<HashMap<String, String>> {
+    async fn mdns_raw(&self) -> Result<String> {
         let mut conn = self
             .adb_client()
             .make_connection(Some(std::time::Duration::from_secs(5)))
@@ -704,9 +724,16 @@ impl Modules {
             .await
             .map_err(|e| e.to_string())?;
         conn.check_okay().await.map_err(|e| e.to_string())?;
-        Ok(mdns_services(
-            &conn.read_string_block().await.map_err(|e| e.to_string())?,
-        ))
+        conn.read_string_block().await.map_err(|e| e.to_string())
+    }
+    pub async fn mdns_connect(&self) -> Result<HashMap<String, String>> {
+        Ok(mdns_services(&self.mdns_raw().await?))
+    }
+    pub async fn mdns_pairing(&self) -> Result<HashMap<String, String>> {
+        Ok(mdns_pairing_services(&self.mdns_raw().await?))
+    }
+    async fn mdns(&self) -> Result<HashMap<String, String>> {
+        self.mdns_connect().await
     }
     #[cfg(not(target_os="android"))]
     pub async fn phones(
@@ -757,6 +784,7 @@ impl Modules {
                 removed: false,
                 id: format!("unverified:{}", digest(transport.as_bytes())),
                 name: "Android".into(),
+                alias: None,
                 transports: vec![transport.clone()],
                 active_transport: None,
                 state: device.state.clone(),
@@ -804,7 +832,7 @@ impl Modules {
             }
         }
         for route in routes.values() {
-            by_id.entry(route.physical.clone()).or_insert_with(||PhoneInfo{removed:false,id:route.physical.clone(),name:route.name.clone(),transports:vec![route.address.clone()],active_transport:None,state:"offline".into(),reason:Some("Previously verified phone is offline; only its remembered mDNS identity can auto-reconnect. Use human Connect if the service identity changed.".into())});
+            by_id.entry(route.physical.clone()).or_insert_with(||PhoneInfo{removed:false,id:route.physical.clone(),name:route.name.clone(),alias:None,transports:vec![route.address.clone()],active_transport:None,state:"offline".into(),reason:Some("Previously verified phone is offline; only its remembered mDNS identity can auto-reconnect. Use human Connect if the service identity changed.".into())});
         }
         crate::identity::private_write(
             &routes_path,
@@ -832,7 +860,7 @@ impl Modules {
     pub async fn phones(&self,_removed:&std::collections::HashSet<String>)->Result<Vec<PhoneInfo>> {
         self.ready("mobile").await?;
         let status=self.companion.status().await;let ready=status.is_ok();
-        Ok(vec![PhoneInfo{id:"local".into(),name:crate::android::property("ro.product.model").unwrap_or("Android".into()),removed:false,transports:vec!["local".into()],active_transport:Some("local".into()),state:if ready {"device"} else {"unavailable"}.into(),reason:status.err()}])
+        Ok(vec![PhoneInfo{id:"local".into(),name:crate::android::property("ro.product.model").unwrap_or("Android".into()),alias:None,removed:false,transports:vec!["local".into()],active_transport:Some("local".into()),state:if ready {"device"} else {"unavailable"}.into(),reason:status.err()}])
     }
     pub async fn health(&self) {
         #[cfg(target_os="android")]

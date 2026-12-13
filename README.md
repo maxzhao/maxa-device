@@ -24,7 +24,9 @@ Maxa 的设备端应用：把可信宿主上的文件与命令执行、Windows �
 | --- | --- | --- |
 | System | 远程文件、搜索、命令、受管任务 | Rust backend、固定版本 ripgrep |
 | Windows | 原生 UI 树、截图、输入、窗口与虚拟桌面；14 个工具 | 同一 App 可执行文件派生的受管 worker |
-| Mobile | Android 元素、点击、输入、截图、录屏等；30 个工具 | 私有 ADB、loopback-only 手机辅助 JAR |
+| Mobile | 30 个 Android 自动化工具，另支持 Maxa 内置文件工具访问手机共享存储 | 私有 ADB、loopback-only 手机辅助 JAR、受管文件与检索组件 |
+
+手机文件操作使用 Windows 宿主 `target` 和手机 `device`（别名、物理 ID 或活动传输串），路径限 `/sdcard` 或 `/storage/emulated/0`。默认只读；写入、编辑、移动、删除及复制到手机须由用户在本机设置中开启“允许修改手机共享存储”。该开关适用于所有连接的手机。检索需要支持受管 rg 的 arm64 设备（API 30+）；文件组件按需部署并校验摘要。手机复制不允许符号链接。
 
 Windows 模块面向活动交互桌面。虚拟桌面接口包含 Win10 build 19041+ 分支，但 Win10 和 Win11 22621 分支尚未经过实机验收；不支持的环境会明确报错，不应把构建成功当作全平台验证。
 

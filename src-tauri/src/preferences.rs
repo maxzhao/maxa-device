@@ -63,6 +63,8 @@ pub struct Preferences {
     pub appearance: Appearance,
     #[serde(default)]
     pub copy_symlinks: bool,
+    #[serde(default)]
+    pub phone_storage_write: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -73,6 +75,7 @@ impl Default for Preferences {
                 .collect(),
             appearance: Appearance::default(),
             copy_symlinks: false,
+            phone_storage_write: false,
         }
     }
 }

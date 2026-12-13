@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { snapshotEvent } from '../contracts';
-import type { Commands, DeviceSnapshot, ModuleId, PairRequest } from '../contracts';
+import type { Commands, DeviceSnapshot, ModuleId, PairRequest, QrPairStatus } from '../contracts';
 import './style.css';
 import { t, html, locale, setLanguage } from './i18n';
 import type { Settings, Appearance } from '../contracts';
@@ -111,7 +111,7 @@ function devices() {
     <section class="panel"><div class="panel-title"><h2>连接这台设备</h2><span class="tag">由 Maxa 主动申请</span></div><p>在 MaxaConfig 的设备页选择局域网设备，或输入这台电脑的可达 IP:Port。收到申请后，核对双方显示的核对码并批准。</p><p class="hint">服务监听：<code>${escape(snapshot?.service.address || t("尚未就绪"))}</code>。监听地址不一定能从其他机器访问；跨网段需要可达地址，不提供自动穿透。</p><div class="info-line"><span>◈</span><p>批准的是可信客户端，不是单个目录。它可使用当前及以后开启的模块；关闭模块、移除手机或解除配对可持续禁止访问。停止只取消当前操作。</p></div></section>
     ${(requests.length ? html `<section class="panel requests"><div class="panel-title"><h2>等待你确认</h2><span class="count">${requests.length}</span></div>${requests.map(request => html `<div class="list-row"><div><strong>${escape(request.clientName)}</strong><p class="muted">申请于 ${time(request.createdAt)}</p><code>${escape(short(request.clientIdentity))}</code></div><button class="button primary" data-action="review" data-id="${escape(request.id)}">核对并批准</button></div>`).join('')}</section>` : '')}
     <section class="panel"><div class="panel-title"><h2>已授权客户端</h2><span class="muted">${clients.length} 个长期配对</span></div>${(clients.length ? clients.map(client => html `<div class="list-row"><div><strong>${escape(client.name)}</strong><p class="muted">可使用 App 已开启的模块 · 无控制租期</p><code title="${escape(client.id)}">${escape(short(client.id))}</code></div><button class="button subtle danger-text" data-action="revoke" data-id="${escape(client.id)}"${disabled(`revoke:${client.id}`)}>解除配对</button></div>`).join('') : empty(t("还没有已授权客户端"), t("请从 Maxa 的设备页发起控制申请。")))}</section>
-    <section class="panel"><div class="panel-title"><h2>Android 设备</h2><button class="button subtle" data-action="phones"${disabled('phones')}>刷新设备</button></div>${(phones.length ? phones.map(phone => html `<div class="phone-row"><div class="phone-icon">▯</div><div class="grow"><strong>${escape(phone.name)}</strong><p class="muted">${escape(phone.activeTransport || t("当前没有连接通道"))}</p>${(phone.reason ? `<p class="inline-error">${escape(phone.reason)}</p>` : '')}<code>${escape(phone.id)}</code><button class="button subtle copy-phone" data-action="copy-phone" data-id="${escape(phone.id)}">复制设备 ID</button></div><div class="phone-controls">${badge(phone.state)}${(phone.removed ? t("<span class=\"tag paused\">已移除</span>") : '')}<button class="button ${(phone.removed ? 'primary' : 'danger')}" data-action="${(phone.removed ? 'phone-add' : 'phone-stop')}" data-id="${escape(phone.id)}"${disabled(`phone:${phone.id}`)}>${(phone.removed ? t("重新添加") : t("停止当前操作"))}</button>${(phone.removed ? '' : html `<button class="button subtle danger-text" data-action="phone-remove" data-id="${escape(phone.id)}"${disabled(`phone:${phone.id}`)}>移除设备</button>`)}</div></div>`).join('') : empty(t("没有已添加的 Android"), t("开启 Android 模块后，通过 USB 授权或无线配对添加设备。")))}${(removedPhones.length ? html `<details><summary>已移除设备 (${removedPhones.length})</summary><p class="hint">这些记录仅用于阻止自动重新添加，不表示设备仍可访问。</p>${removedPhones.map(phone => html `<div class="list-row"><div><strong>${escape(phone.name)}</strong><p class="muted">已移除 · 不会自动恢复</p><code>${escape(short(phone.id))}</code></div><button class="button" data-action="phone-add" data-id="${escape(phone.id)}"${disabled(`phone:${phone.id}`)}>重新添加</button></div>`).join('')}</details>` : '')}<div class="phone-connect-actions"><button class="button" data-action="phone-pair">无线配对</button><button class="button subtle" data-action="phone-connect">连接已配对手机</button></div><p class="hint">新请求自动尝试恢复连接，无需续租或手动恢复控制。移除的设备不会自动加回；手机调试授权及配对码仍由本人在本地处理。</p></section>`;
+    <section class="panel"><div class="panel-title"><h2>Android 设备</h2><button class="button subtle" data-action="phones"${disabled('phones')}>刷新设备</button></div>${(phones.length ? phones.map(phone => html `<div class="phone-row"><div class="phone-icon">▯</div><div class="grow"><div class="phone-title"><strong>${escape(phone.alias || phone.name)}</strong>${(phone.alias && phone.alias !== phone.name ? `<span class="phone-model">${escape(phone.name)}</span>` : '')}</div><p class="muted">${escape(phone.activeTransport || t("当前没有连接通道"))}</p>${(phone.reason ? `<p class="inline-error">${escape(phone.reason)}</p>` : '')}<code>${escape(phone.id)}</code>${(phone.id.startsWith('android:') ? html `<button class="button subtle copy-phone" data-action="phone-rename" data-id="${escape(phone.id)}">编辑别名</button>` : '')}<button class="button subtle copy-phone" data-action="copy-phone" data-id="${escape(phone.id)}">复制设备 ID</button></div><div class="phone-controls">${badge(phone.state)}${(phone.removed ? t("<span class=\"tag paused\">已移除</span>") : '')}<button class="button ${(phone.removed ? 'primary' : 'danger')}" data-action="${(phone.removed ? 'phone-add' : 'phone-stop')}" data-id="${escape(phone.id)}"${disabled(`phone:${phone.id}`)}>${(phone.removed ? t("重新添加") : t("停止当前操作"))}</button>${(phone.removed ? '' : html `<button class="button subtle danger-text" data-action="phone-remove" data-id="${escape(phone.id)}"${disabled(`phone:${phone.id}`)}>移除设备</button>`)}</div></div>`).join('') : empty(t("没有已添加的 Android"), t("开启 Android 模块后，通过 USB 授权或无线配对添加设备。")))}${(removedPhones.length ? html `<details><summary>已移除设备 (${removedPhones.length})</summary><p class="hint">这些记录仅用于阻止自动重新添加，不表示设备仍可访问。</p>${removedPhones.map(phone => html `<div class="list-row"><div><div class="phone-title"><strong>${escape(phone.alias || phone.name)}</strong>${(phone.alias && phone.alias !== phone.name ? `<span class="phone-model">${escape(phone.name)}</span>` : '')}</div><p class="muted">已移除 · 不会自动恢复</p><code>${escape(short(phone.id))}</code></div><button class="button" data-action="phone-add" data-id="${escape(phone.id)}"${disabled(`phone:${phone.id}`)}>重新添加</button></div>`).join('')}</details>` : '')}<div class="phone-connect-actions"><button class="button primary" data-action="phone-pair">无线配对</button><button class="button subtle" data-action="phone-connect">连接已配对手机</button></div><p class="hint">新请求自动尝试恢复连接，无需续租或手动恢复控制。移除的设备不会自动加回；手机调试授权及配对码仍由本人在本地处理。</p></section>`;
 }
 function activity() {
     const controls = snapshot?.controls ?? [];
@@ -128,6 +128,7 @@ function settingsPage() {
     return html `<div class="page-heading"><div class="eyebrow">PREFERENCES</div><h1>设置</h1><p>更改自动保存到本机，下次启动继续使用。</p></div>
     <section class="panel"><fieldset class="settings-fields"${(busy.has('settings') ? ' disabled' : '')}>
     <label class="setting-row"><span><b>随 Windows 登录启动</b><small>仅为当前用户设置，不需要管理员权限。</small></span><input type="checkbox" data-setting="autostart"${(settings.autostart ? ' checked' : '')}></label>
+    <label class="setting-row"><span><b>允许修改手机共享存储</b><small>适用于通过此电脑连接的所有 ADB 手机。关闭后仍可读取和复制到电脑。</small></span><input type="checkbox" data-setting="phoneStorageWrite"${(settings.phoneStorageWrite ? ' checked' : '')}></label>
     <label class="setting-row"><span><b>允许复制符号链接</b><small>${escape(settings.copySymlinksError ?? t('需要 Windows 开发者模式；只有验证通过后才会开启。'))}</small></span><input type="checkbox" data-setting="copySymlinks"${(settings.copySymlinks ? ' checked' : '')}></label>
     ${settings.copySymlinksError ? html`<div class="setting-row"><span></span><button class="button" data-action="developer-settings">打开 Windows 开发者设置</button></div>` : ''}
     <label class="setting-row"><span><b>启动时最小化到系统托盘</b><small>后台恢复模块；通过右下角托盘打开窗口。</small></span><input type="checkbox" data-setting="startMinimized"${(a.startMinimized ? ' checked' : '')}></label>
@@ -185,6 +186,180 @@ function dialog(title: string, body: string, submitLabel: string, onSubmit: (for
     });
     element.showModal();
 }
+function openPhoneRenameDialog(phoneId: string, currentAlias: string, modelName: string) {
+    const body = `<p>${escape(t("为这台 Android 设置易于识别的别名（留空则清除别名，恢复显示硬件型号）。同一台电脑下的别名不能重复。"))}</p><label for="phone-alias-input">${escape(t("设备别名"))}</label><input id="phone-alias-input" name="alias" value="${escape(currentAlias)}" placeholder="${escape(modelName)}" maxlength="64" autocomplete="off">`;
+    dialog(t("编辑 Android 设备别名"), body, t("保存别名"), async (form) => {
+        const alias = String(new FormData(form).get('alias') ?? '').trim();
+        await operate(`phone-rename:${phoneId}`, 'device_phone_rename', { phoneId, alias });
+        announce(alias ? t("设备别名已更新") : t("设备别名已清除"));
+    });
+}
+function openWirelessPairDialog() {
+    dialogRoot.innerHTML = `<dialog aria-labelledby="dialog-title"><div class="dialog-heading"><h2 id="dialog-title">${escape(t("Android 无线配对"))}</h2><button type="button" class="icon-button" data-close aria-label="${escape(t("关闭"))}">×</button></div><div class="tab-bar" role="tablist"><button type="button" class="tab-button active" role="tab" aria-selected="true" data-pair-tab="qr">${escape(t("扫码配对"))}</button><button type="button" class="tab-button" role="tab" aria-selected="false" data-pair-tab="code">${escape(t("配对码配对"))}</button></div><div id="pair-qr-pane"><p>${escape(t("在手机“开发者选项 → 无线调试 → 使用二维码配对设备”中扫描下方二维码。配对密钥仅保存在本地内存，不会写入日志或发送给 Agent。"))}</p><div class="qr-stage"><div class="qr-frame" id="qr-frame"><span class="spinner"></span></div><div class="qr-meta"><span id="qr-status">${escape(t("正在生成配对二维码…"))}</span><span id="qr-countdown"></span></div></div><p class="dialog-error" id="qr-error" role="alert"></p><div class="dialog-actions"><button type="button" class="button subtle" id="qr-refresh">${escape(t("刷新二维码"))}</button><button type="button" class="button primary" id="qr-rename" hidden>${escape(t("设置设备别名"))}</button><button type="button" class="button subtle" data-close>${escape(t("关闭"))}</button></div></div><form id="pair-code-pane" hidden><p>${escape(t("在手机“无线调试 → 使用配对码配对设备”中取得以下信息。配对码不会写入日志或发送给 Agent。"))}</p><label for="phone-pair-address">${escape(t("IP 与配对端口"))}</label><input id="phone-pair-address" name="address" placeholder="${escape(t("IP:配对端口"))}" required autocomplete="off"><label for="phone-pair-code">${escape(t("六位配对码"))}</label><input id="phone-pair-code" name="code" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off"><p class="dialog-error" id="code-error" role="alert"></p><div class="dialog-actions"><button type="button" class="button subtle" data-close>${escape(t("取消"))}</button><button class="button primary" type="submit">${escape(t("确认配对"))}</button></div></form></dialog>`;
+    const element = dialogRoot.querySelector('dialog')!;
+    const qrPane = element.querySelector<HTMLElement>('#pair-qr-pane')!;
+    const codeForm = element.querySelector<HTMLFormElement>('#pair-code-pane')!;
+    const qrFrame = element.querySelector<HTMLElement>('#qr-frame')!;
+    const qrStatus = element.querySelector<HTMLElement>('#qr-status')!;
+    const qrCountdown = element.querySelector<HTMLElement>('#qr-countdown')!;
+    const qrError = element.querySelector<HTMLElement>('#qr-error')!;
+    const qrRefresh = element.querySelector<HTMLButtonElement>('#qr-refresh')!;
+    const qrRename = element.querySelector<HTMLButtonElement>('#qr-rename')!;
+    const codeError = element.querySelector<HTMLElement>('#code-error')!;
+    let activeSessionId: string | null = null;
+    let activeExpiresAt = 0;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let connectedPhone: { id: string; name: string; alias: string } | null = null;
+    let closed = false;
+    let submittingCode = false;
+
+    const stopPolling = () => {
+        if (pollTimer !== undefined) {
+            clearInterval(pollTimer);
+            pollTimer = undefined;
+        }
+    };
+    const cancelSession = () => {
+        stopPolling();
+        const sid = activeSessionId;
+        activeSessionId = null;
+        if (sid) {
+            void command('device_phone_qr_cancel', { sessionId: sid }).catch(() => { });
+        }
+    };
+    const phaseText = (st: QrPairStatus) => {
+        switch (st.phase) {
+            case 'waiting_scan': return t("等待手机扫码…");
+            case 'pairing': return t("已发现手机，正在无线配对…");
+            case 'connecting': return t("配对成功，正在自动连接…");
+            case 'connected': return `${t("已连接：")}${st.phoneAlias || st.phoneName || st.phoneId || 'Android'}`;
+            case 'paired_unconnected': return t("配对成功，尚未自动连接");
+            case 'expired': return t("二维码已过期，请刷新");
+            case 'cancelled': return t("已取消扫码配对");
+            case 'failed': return t("配对失败");
+            default: return st.phase;
+        }
+    };
+    const updateCountdown = () => {
+        if (!activeSessionId || !activeExpiresAt) {
+            qrCountdown.textContent = '';
+            return;
+        }
+        const left = Math.max(0, Math.ceil((activeExpiresAt - Date.now()) / 1000));
+        qrCountdown.textContent = left > 0 ? `${left}s` : '';
+    };
+    const startQr = async () => {
+        cancelSession();
+        connectedPhone = null;
+        qrRename.hidden = true;
+        qrError.textContent = '';
+        qrStatus.textContent = t("正在生成配对二维码…");
+        qrCountdown.textContent = '';
+        qrFrame.innerHTML = '<span class="spinner"></span>';
+        qrRefresh.disabled = true;
+        try {
+            const started = await command('device_phone_qr_start', {});
+            if (closed) {
+                void command('device_phone_qr_cancel', { sessionId: started.sessionId }).catch(() => { });
+                return;
+            }
+            activeSessionId = started.sessionId;
+            activeExpiresAt = started.expiresAt;
+            qrFrame.innerHTML = started.qrSvg;
+            qrStatus.textContent = t("等待手机扫码…");
+            updateCountdown();
+            pollTimer = setInterval(() => {
+                if (closed || !activeSessionId) return;
+                updateCountdown();
+                const sid = activeSessionId;
+                void command('device_phone_qr_status', { sessionId: sid }).then(async st => {
+                    if (closed || activeSessionId !== sid) return;
+                    qrStatus.textContent = phaseText(st);
+                    if (st.error) qrError.textContent = st.error;
+                    if (['connected', 'paired_unconnected', 'failed', 'expired', 'cancelled'].includes(st.phase)) {
+                        stopPolling();
+                        activeSessionId = null;
+                        qrCountdown.textContent = '';
+                        if (st.phase === 'connected') {
+                            try {
+                                snapshot = await command('device_snapshot', {});
+                                render();
+                            } catch { /* keep dialog visible */ }
+                            announce(t("Android 扫码配对并连接成功"));
+                            if (st.phoneId && st.phoneId.startsWith('android:')) {
+                                connectedPhone = { id: st.phoneId, name: st.phoneName || 'Android', alias: st.phoneAlias || '' };
+                                qrRename.hidden = false;
+                            }
+                        }
+                    }
+                }).catch(err => {
+                    if (!closed && activeSessionId === sid) qrError.textContent = String(err);
+                });
+            }, 700);
+        } catch (err) {
+            qrFrame.innerHTML = '';
+            qrStatus.textContent = t("无法启动扫码配对");
+            qrError.textContent = String(err);
+        } finally {
+            qrRefresh.disabled = false;
+        }
+    };
+
+    element.addEventListener('cancel', event => { if (submittingCode) event.preventDefault(); });
+    element.addEventListener('close', () => {
+        closed = true;
+        cancelSession();
+        element.remove();
+    });
+    element.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', () => element.close()));
+    qrRefresh.addEventListener('click', () => { void startQr(); });
+    qrRename.addEventListener('click', () => {
+        const target = connectedPhone;
+        element.close();
+        if (target) openPhoneRenameDialog(target.id, target.alias, target.name);
+    });
+    element.querySelectorAll<HTMLButtonElement>('[data-pair-tab]').forEach(tab => {
+        tab.addEventListener('click', () => {
+            const selected = tab.dataset.pairTab;
+            element.querySelectorAll<HTMLButtonElement>('[data-pair-tab]').forEach(b => {
+                const on = b.dataset.pairTab === selected;
+                b.classList.toggle('active', on);
+                b.setAttribute('aria-selected', String(on));
+            });
+            const isQr = selected === 'qr';
+            qrPane.hidden = !isQr;
+            codeForm.hidden = isQr;
+            if (isQr) {
+                if (!activeSessionId && !connectedPhone) void startQr();
+            } else {
+                cancelSession();
+            }
+        });
+    });
+    codeForm.addEventListener('submit', event => {
+        event.preventDefault();
+        if (submittingCode) return;
+        submittingCode = true;
+        codeError.textContent = '';
+        const buttons = Array.from(codeForm.querySelectorAll<HTMLButtonElement>('button'));
+        buttons.forEach(b => { b.disabled = true; });
+        const values = new FormData(codeForm);
+        void operate('phone-pair', 'device_phone_pair', {
+            address: String(values.get('address') ?? '').trim(),
+            pairCode: String(values.get('code') ?? ''),
+        }).then(() => {
+            announce(t("配对已完成；如设备未自动出现，请连接无线调试主页显示的地址"));
+            element.close();
+        }).catch(err => {
+            codeError.textContent = String(err);
+        }).finally(() => {
+            submittingCode = false;
+            buttons.forEach(b => { b.disabled = false; });
+        });
+    });
+    element.showModal();
+    void startQr();
+}
 function review(request: PairRequest) {
     const body = html `<p><strong>${escape(request.clientName)}</strong> 请求控制这台设备。</p><p class="hint">请与发起请求的 Maxa 设备页逐字核对。名称相同不代表身份相同；不一致时拒绝。</p><div class="panel"><span class="muted">核对码</span><h2><code>${escape(request.verificationCode)}</code></h2><p class="muted">客户端身份</p><code>${escape(request.clientIdentity)}</code></div><p>批准后，该客户端可长期使用 App 当前和以后开启的所有模块，包括相应文件、命令、桌面和手机操作。没有目录沙箱或逐项权限表；关闭模块、移除手机或解除配对可持续禁止访问，停止只取消当前操作。</p><button class="button subtle danger-text" type="button" id="reject-pair">拒绝请求</button>`;
     dialog(t("核对并批准控制"), body, t("核对一致，允许控制"), async () => {
@@ -240,12 +415,15 @@ app.addEventListener('click', event => {
                 announce(t("已重新添加，请以设备实际连接状态为准"));
             });
             break;
+        case 'phone-rename': {
+            const phone = snapshot?.phones.find(item => item.id === id);
+            if (phone && phone.id.startsWith('android:')) {
+                openPhoneRenameDialog(phone.id, phone.alias ?? '', phone.name);
+            }
+            break;
+        }
         case 'phone-pair':
-            dialog(t("Android 无线配对"), t("<p>在手机“无线调试 → 使用配对码配对设备”中取得以下信息。配对码不会写入日志或发送给 Agent。</p><label for=\"phone-pair-address\">IP 与配对端口</label><input id=\"phone-pair-address\" name=\"address\" placeholder=\"IP:配对端口\" required autocomplete=\"off\"><label for=\"phone-pair-code\">六位配对码</label><input id=\"phone-pair-code\" name=\"code\" type=\"password\" inputmode=\"numeric\" pattern=\"[0-9]{6}\" maxlength=\"6\" required autocomplete=\"off\">"), t("确认配对"), async (form) => {
-                const values = new FormData(form);
-                await operate('phone-pair', 'device_phone_pair', { address: String(values.get('address') ?? '').trim(), pairCode: String(values.get('code') ?? '') });
-                announce(t("配对已完成；如设备未自动出现，请连接无线调试主页显示的地址"));
-            });
+            openWirelessPairDialog();
             break;
         case 'phone-connect':
             dialog(t("连接已配对 Android"), t("<p>填写手机“无线调试”主页上的地址和端口，不是配对码窗口的端口。重启或重新开启调试后，端口可能变化。</p><label for=\"phone-connect-address\">IP 与连接端口</label><input id=\"phone-connect-address\" name=\"address\" placeholder=\"IP:连接端口\" required autocomplete=\"off\">"), t("连接设备"), async (form) => {
@@ -299,6 +477,8 @@ app.addEventListener('change', event => {
         try {
             settings = field === 'autostart' && input instanceof HTMLInputElement
                 ? await operate('settings', 'device_autostart', { enabled: input.checked })
+                : field === 'phoneStorageWrite' && input instanceof HTMLInputElement
+                    ? await operate('settings', 'device_phone_storage_write', { enabled: input.checked })
                 : field === 'copySymlinks' && input instanceof HTMLInputElement
                     ? await operate('settings', 'device_copy_symlinks', { enabled: input.checked })
                     : await operate('settings', 'device_settings_save', { appearance });

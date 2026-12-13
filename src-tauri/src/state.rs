@@ -11,7 +11,10 @@ use std::{
     },
 };
 use tokio::sync::Mutex;
+mod phone_files;
 pub struct AppState {
+    pub phone_copies: crate::phone_copy::PhoneCopies,
+    phone_files: phone_files::Registry,
     pub preferences: Mutex<crate::preferences::Preferences>,
     settings_change: Mutex<()>,
     shutting_down: AtomicBool,
@@ -40,7 +43,61 @@ pub struct AppState {
     client_epochs: SyncMutex<HashMap<String, u64>>,
     phone_refresh: Mutex<()>,
     removed_phones: Mutex<HashMap<String, PhoneInfo>>,
+    qr_pair: Mutex<Option<QrPairRuntime>>,
     worker_owners: Mutex<HashMap<String, ControlInfo>>,
+}
+struct QrPairRuntime {
+    status: QrPairStatus,
+    cancel: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+const QR_PAIR_TTL_MS: u64 = 120_000;
+const QR_CONNECT_WAIT_STEPS: usize = 25;
+const QR_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+fn random_alnum(len: usize) -> Result<String> {
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 32];
+    let limit = (256usize / QR_ALPHABET.len()) * QR_ALPHABET.len();
+    while out.len() < len {
+        getrandom::getrandom(&mut buf).map_err(|e| format!("random generation failed: {e}"))?;
+        for &b in &buf {
+            if (b as usize) < limit {
+                out.push(QR_ALPHABET[(b as usize) % QR_ALPHABET.len()] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn qr_payload(service_name: &str, password: &str) -> String {
+    format!("WIFI:T:ADB;S:{service_name};P:{password};;")
+}
+
+pub fn render_qr_svg(payload: &str) -> Result<String> {
+    let code = qrcode::QrCode::with_error_correction_level(
+        payload.as_bytes(),
+        qrcode::EcLevel::M,
+    )
+    .map_err(|e| format!("QR encoding failed: {e}"))?;
+    Ok(code
+        .render::<qrcode::render::svg::Color>()
+        .quiet_zone(true)
+        .min_dimensions(220, 220)
+        .dark_color(qrcode::render::svg::Color("#111111"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build())
+}
+
+fn address_host(address: &str) -> Option<String> {
+    if let Some(rest) = address.strip_prefix('[') {
+        rest.split_once("]:").map(|(host, _)| host.to_string())
+    } else {
+        address.rsplit_once(':').map(|(host, _)| host.to_string())
+    }
 }
 #[derive(Clone)]
 struct ControlEpoch {
@@ -171,6 +228,8 @@ impl AppState {
             jobs,
             files,
             transfers: crate::transfer::Transfers::default(),
+            phone_copies: Default::default(),
+            phone_files: Default::default(),
             artifacts,
             data: data.clone(),
             service: Mutex::new(ServiceInfo {
@@ -193,6 +252,7 @@ impl AppState {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
                 Err(e) => return Err(e.to_string()),
             }),
+            qr_pair: Mutex::new(None),
             worker_owners: Mutex::new(HashMap::new()),
         }))
     }
@@ -315,7 +375,240 @@ impl AppState {
                 phones.push(p);
             }
         }
+        let aliases = self.store.phone_aliases();
+        for phone in &mut phones {
+            phone.alias = aliases.get(&phone.id).cloned();
+        }
         phones
+    }
+    pub async fn rename_phone(&self, physical: &str, alias: &str) -> Result<Option<String>> {
+        if !physical.starts_with("android:") {
+            return Err("Phone alias requires a verified Android physical ID".into());
+        }
+        let exists = self.phone_status().await.iter().any(|p| p.id == physical);
+        if !exists {
+            return Err("unknown physical phone".into());
+        }
+        self.store.set_phone_alias(physical, alias)
+    }
+    pub async fn cancel_qr_pair(&self, session_id: Option<&str>) -> Result<()> {
+        let mut slot = self.qr_pair.lock().await;
+        if let Some(current) = slot.as_mut() {
+            if session_id.is_none() || session_id == Some(current.status.session_id.as_str()) {
+                current.cancel.store(true, Ordering::SeqCst);
+                current.notify.notify_waiters();
+                if matches!(current.status.phase.as_str(), "waiting_scan" | "pairing" | "connecting") {
+                    current.status.phase = "cancelled".into();
+                }
+                if session_id.is_none() {
+                    *slot = None;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub async fn qr_pair_status(&self, session_id: &str) -> Result<QrPairStatus> {
+        let mut slot = self.qr_pair.lock().await;
+        let current = slot
+            .as_mut()
+            .filter(|s| s.status.session_id == session_id)
+            .ok_or("UNKNOWN_QR_SESSION")?;
+        if current.status.phase == "waiting_scan" && now() >= current.status.expires_at {
+            current.cancel.store(true, Ordering::SeqCst);
+            current.notify.notify_waiters();
+            current.status.phase = "expired".into();
+        }
+        Ok(current.status.clone())
+    }
+    #[cfg(not(target_os = "android"))]
+    pub async fn start_qr_pair(self: &Arc<Self>) -> Result<QrPairStart> {
+        self.modules.ready("mobile").await?;
+        let session_id = id();
+        let service_name = format!("maxa-{}", random_alnum(12)?);
+        let mut password = random_alnum(20)?;
+        let payload = qr_payload(&service_name, &password);
+        let qr_svg = render_qr_svg(&payload)?;
+        let expires_at = now() + QR_PAIR_TTL_MS;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut slot = self.qr_pair.lock().await;
+            if let Some(previous) = slot.take() {
+                previous.cancel.store(true, Ordering::SeqCst);
+                previous.notify.notify_waiters();
+            }
+            *slot = Some(QrPairRuntime {
+                status: QrPairStatus {
+                    session_id: session_id.clone(),
+                    phase: "waiting_scan".into(),
+                    phone_id: None,
+                    phone_name: None,
+                    phone_alias: None,
+                    error: None,
+                    expires_at,
+                },
+                cancel: cancel.clone(),
+                notify: notify.clone(),
+            });
+        }
+        let app = self.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            let daemon = mdns_sd::ServiceDaemon::new().ok();
+            let receiver = daemon
+                .as_ref()
+                .and_then(|d| d.browse("_adb-tls-pairing._tcp.local.").ok());
+            let mut pairing_addr: Option<String> = None;
+            let expected_prefix = format!("{service_name}.");
+            while !cancel.load(Ordering::SeqCst) && now() < expires_at {
+                if let Some(rx) = receiver.as_ref() {
+                    while let Ok(event) = rx.try_recv() {
+                        if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                            if info.get_fullname().starts_with(&expected_prefix) {
+                                let port = info.get_port();
+                                let chosen = info
+                                    .get_addresses()
+                                    .iter()
+                                    .find(|ip| ip.is_ipv4())
+                                    .or_else(|| info.get_addresses().iter().next());
+                                if let Some(ip) = chosen {
+                                    pairing_addr = Some(match ip {
+                                        std::net::IpAddr::V4(v4) => format!("{v4}:{port}"),
+                                        std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if pairing_addr.is_none() {
+                    if let Ok(services) = app.modules.mdns_pairing().await {
+                        if let Some(addr) = services.get(&service_name) {
+                            pairing_addr = Some(addr.clone());
+                        }
+                    }
+                }
+                if pairing_addr.is_some() {
+                    break;
+                }
+                tokio::select! {
+                    _ = notify.notified() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+                }
+            }
+            if let Some(d) = daemon {
+                let _ = d.shutdown();
+            }
+            let Some(addr) = pairing_addr else {
+                password.clear();
+                let mut slot = app.qr_pair.lock().await;
+                if let Some(cur) = slot.as_mut().filter(|s| s.status.session_id == sid) {
+                    if cur.status.phase == "waiting_scan" {
+                        cur.status.phase = if cancel.load(Ordering::SeqCst) {
+                            "cancelled".into()
+                        } else {
+                            "expired".into()
+                        };
+                    }
+                }
+                return;
+            };
+            {
+                let mut slot = app.qr_pair.lock().await;
+                if let Some(cur) = slot.as_mut().filter(|s| s.status.session_id == sid) {
+                    if cancel.load(Ordering::SeqCst) {
+                        password.clear();
+                        cur.status.phase = "cancelled".into();
+                        return;
+                    }
+                    cur.status.phase = "pairing".into();
+                } else {
+                    password.clear();
+                    return;
+                }
+            }
+            let pair_result = app.modules.pair_phone_qr(&addr, &password).await;
+            password.clear();
+            if let Err(e) = pair_result {
+                let mut slot = app.qr_pair.lock().await;
+                if let Some(cur) = slot.as_mut().filter(|s| s.status.session_id == sid) {
+                    cur.status.phase = "failed".into();
+                    cur.status.error = Some(e);
+                }
+                return;
+            }
+            {
+                let mut slot = app.qr_pair.lock().await;
+                if let Some(cur) = slot.as_mut().filter(|s| s.status.session_id == sid) {
+                    if cancel.load(Ordering::SeqCst) {
+                        cur.status.phase = "cancelled".into();
+                        return;
+                    }
+                    cur.status.phase = "connecting".into();
+                } else {
+                    return;
+                }
+            }
+            let paired_host = address_host(&addr);
+            let mut connected_phone: Option<PhoneInfo> = None;
+            for _ in 0..QR_CONNECT_WAIT_STEPS {
+                if cancel.load(Ordering::SeqCst) {
+                    let mut slot = app.qr_pair.lock().await;
+                    if let Some(cur) = slot.as_mut().filter(|s| s.status.session_id == sid) {
+                        cur.status.phase = "cancelled".into();
+                    }
+                    return;
+                }
+                if let Some(ref host) = paired_host {
+                    if let Ok(connect_services) = app.modules.mdns_connect().await {
+                        for connect_addr in connect_services.values() {
+                            if address_host(connect_addr).as_deref() == Some(host.as_str()) {
+                                let _ = app.connect_phone(connect_addr).await;
+                            }
+                        }
+                    }
+                }
+                let _ = app.refresh_phones().await;
+                let phones = app.phone_status().await;
+                if let Some(found) = phones.into_iter().find(|p| {
+                    !p.removed
+                        && p.state == "device"
+                        && p.active_transport.as_deref().is_some_and(|t| {
+                            paired_host
+                                .as_deref()
+                                .is_some_and(|h| address_host(t).as_deref() == Some(h))
+                        })
+                }) {
+                    connected_phone = Some(found);
+                    break;
+                }
+                tokio::select! {
+                    _ = notify.notified() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+                }
+            }
+            let mut slot = app.qr_pair.lock().await;
+            if let Some(cur) = slot.as_mut().filter(|s| s.status.session_id == sid) {
+                if let Some(phone) = connected_phone {
+                    cur.status.phase = "connected".into();
+                    cur.status.phone_id = Some(phone.id);
+                    cur.status.phone_name = Some(phone.name);
+                    cur.status.phone_alias = phone.alias;
+                    cur.status.error = None;
+                } else {
+                    cur.status.phase = "paired_unconnected".into();
+                    cur.status.error = Some(
+                        "Pairing succeeded, but the wireless connect port did not appear automatically; keep Wireless Debugging enabled and use Connect.".into(),
+                    );
+                }
+            }
+        });
+        Ok(QrPairStart {
+            session_id,
+            qr_svg,
+            expires_at,
+        })
     }
     pub async fn remove_phone(&self, physical: &str) -> Result<()> {
         let mut phone = self
@@ -489,6 +782,7 @@ impl AppState {
                 return Err("unknown physical phone".into());
             }
             let mut activities = self.activities.lock().await;
+            self.cancel_phone_files(None, Some(physical), false);
             self.invalidate_control("mobile", physical).await;
             let removed = self
                 .worker_owners
@@ -510,6 +804,7 @@ impl AppState {
         Ok(())
     }
     pub async fn stop(&self, client: Option<&str>) {
+        self.cancel_phone_files(client, None, false);
         let mut activities = self.activities.lock().await;
         if let Some(client) = client {
             *self
@@ -653,6 +948,7 @@ impl AppState {
         saved.and(runtime)
     }
     async fn set_module_runtime(&self, module: &str, enabled: bool) -> Result<()> {
+        if module == "mobile" && !enabled { self.cancel_phone_files(None, None, false); }
         if module == "system" && !enabled { self.transfers.cancel(None, &self.store); }
         if module == "system" && !enabled {
             self.jobs.set_enabled(false).await;
@@ -695,7 +991,9 @@ impl AppState {
     }
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.cancel_qr_pair(None).await;
         self.transfers.cancel(None, &self.store);
+        self.cancel_phone_files(None, None, false);
         let _change = self.settings_change.lock().await;
         self.jobs.set_enabled(false).await;
         self.stop(None).await;
@@ -781,8 +1079,9 @@ impl AppState {
             return Err("requestId/chatId required".into());
         }
         if call.operation == "device.status" {
-            let phones = self.phone_status().await.into_iter().collect::<Vec<_>>();
+            let phones = self.phone_file_status().await;
             let mut status = json!({"hostId":self.identity.public.host_id,"service":self.service.lock().await.clone(),"modules":self.module_statuses().await,"phones":phones,"trusted":true,"copyVersion":1,"copyInternalSymlinks":self.copy_symlinks_status().await.0,"maxFileBytes":crate::transfer::MAX_FILE_BYTES});
+            status["readPageVersion"] = json!(1);
             status.as_object_mut().unwrap().extend(crate::environment::context().as_object().unwrap().clone());
             #[cfg(windows)]
             if let Some(apk)=crate::environment::companion_apk(&self.modules.resources) {status["companionApk"]=apk;}
@@ -791,7 +1090,8 @@ impl AppState {
               status["companion"]=match self.modules.companion.status().await {Ok(v)=>v,Err(e)=>json!({"ready":false,"missing":e})}; }
             return Ok(status);
         }
-        if call.operation == "copy.status" || call.operation == "copy.cancel" {
+        let phone_endpoint = !call.arguments["device"].is_null();
+        if !phone_endpoint && (call.operation == "copy.status" || call.operation == "copy.cancel") {
             return self.transfers.operation(&self.files,&self.store,&client.id,&call.chat_id,&call.operation,&call.arguments);
         }
         if call.operation == "client.revoke_self" {
@@ -830,8 +1130,8 @@ impl AppState {
         // Capture resource generation before waiting for serialized effects: old queues
         // must not become fresh operations after an interruption or human stop.
         let queued_epoch = self.queued_control(&client.id, call).await;
-        // All mutations, permission checks and request registration have one owner.
-        let _guard = self.mutation.lock().await;
+        // Phone files use per-device leases; do not queue them behind UI operations.
+        let _guard = if phone_endpoint { None } else { Some(self.mutation.lock().await) };
         if self.shutting_down.load(Ordering::SeqCst) {return Err("HOST_SHUTTING_DOWN".into());}
         if self
             .store
@@ -856,6 +1156,7 @@ impl AppState {
             armed: true,
         };
         let result = match &queued_epoch {
+            Ok(_) if phone_endpoint => self.phone_file_call(client, call).await,
             Ok(epoch) => self.execute(client, call, epoch.as_ref()).await,
             Err(e) => Err(e.clone()),
         };
@@ -906,6 +1207,12 @@ impl AppState {
             "file.stat" => {
                 self.modules.ready("system").await?;
                 self.files.stat(a)
+            }
+            "file.read_page" => {
+                self.modules.ready("system").await?;
+                let app = self.clone();
+                let args = a.clone();
+                tokio::task::spawn_blocking(move || app.files.read_page(&args)).await.map_err(|e|e.to_string())?
             }
             "file.read" => {
                 self.modules.ready("system").await?;
@@ -1221,7 +1528,7 @@ impl AppState {
                 }
                 if name == "mobile_list_available_devices" {
                     let phones = self.phone_status().await;
-                    let devices:Vec<_>=phones.iter().map(|p|json!({"id":p.active_transport,"name":p.name,"platform":"android","type":"real","state":p.state,"physicalId":p.id,"removed":p.removed})).collect();
+                    let devices:Vec<_>=phones.iter().map(|p|json!({"id":p.active_transport,"name":p.name,"alias":p.alias,"platform":"android","type":"real","state":p.state,"physicalId":p.id,"removed":p.removed})).collect();
                     return Ok(
                         json!({"jsonrpc":"2.0","id":message["id"],"result":{"content":[{"type":"text","text":json!({"devices":devices}).to_string()}]}}),
                     );
@@ -1602,6 +1909,51 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
+    async fn phone_alias_and_qr_pairing_payload_and_lifecycle() {
+        let (root, app, _client) = fixture().await;
+        app.phones.lock().await.push(PhoneInfo {
+            id: "android:deadbeef".into(),
+            name: "24091RPADG".into(),
+            alias: None,
+            transports: vec!["192.168.31.236:37003".into()],
+            active_transport: Some("192.168.31.236:37003".into()),
+            state: "device".into(),
+            reason: None,
+            removed: false,
+        });
+        assert_eq!(
+            app.rename_phone("android:deadbeef", "Pad8").await.unwrap(),
+            Some("Pad8".into())
+        );
+        let phones = app.phone_status().await;
+        assert_eq!(phones[0].alias.as_deref(), Some("Pad8"));
+        assert_eq!(phones[0].name, "24091RPADG");
+
+        let payload = qr_payload("maxa-1234567890ab", "SecretPass1234567890");
+        assert_eq!(payload, "WIFI:T:ADB;S:maxa-1234567890ab;P:SecretPass1234567890;;");
+        let svg = render_qr_svg(&payload).unwrap();
+        assert!(svg.contains("<svg") && svg.contains("</svg>"));
+
+        let started = app.start_qr_pair().await.unwrap();
+        assert!(started.qr_svg.contains("<svg"));
+        let status = app.qr_pair_status(&started.session_id).await.unwrap();
+        assert_eq!(status.phase, "waiting_scan");
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(!status_json.contains("WIFI:T:ADB"));
+        app.cancel_qr_pair(Some(&started.session_id)).await.unwrap();
+        let after = app.qr_pair_status(&started.session_id).await.unwrap();
+        assert_eq!(after.phase, "cancelled");
+
+        drop(app);
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(&root).is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
     async fn recording_staging_survives_failed_publication_until_owner_cleanup() {
         let (root, app, client) = fixture().await;
         let epoch = app.control_epoch("mobile", "phone1").await;
@@ -1718,6 +2070,7 @@ mod tests {
         app.phones.lock().await.push(PhoneInfo {
             id: "phone1".into(),
             name: "test".into(),
+            alias: None,
             transports: vec![],
             active_transport: None,
             state: "offline".into(),

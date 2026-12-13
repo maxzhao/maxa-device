@@ -12,6 +12,7 @@ pub mod model;
 pub mod modules;
 pub mod native_catalog;
 pub mod pairing;
+pub mod phone_copy;
 pub mod preferences;
 pub mod schema;
 pub mod state;

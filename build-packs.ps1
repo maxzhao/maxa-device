@@ -15,6 +15,9 @@ function Require-Hash([string]$Name,[string]$Expected,[string]$Directory=$Runtim
 }
 $rgZip=Require-Hash 'ripgrep-15.1.0-x86_64-pc-windows-msvc.zip' $components.runtimeSources.ripgrep.sha256
 $adbZip=Require-Hash 'platform-tools_r37.0.1-win.zip' $components.runtimeSources.adb.sha256
+$phone=$components.runtimeSources.'phone-rg'
+$phoneRg=Require-Hash $phone.artifact $phone.sha256
+$phoneNotices=Require-Hash $phone.noticeFile $phone.noticeSha256
 $u2Jar=Require-Hash $components.runtimeSources.'u2-jar'.artifact $components.runtimeSources.'u2-jar'.sha256 $PSScriptRoot
 New-Item -ItemType Directory -Path $build|Out-Null
 $runtime=Join-Path $build 'runtimes';New-Item -ItemType Directory $runtime|Out-Null
@@ -24,7 +27,7 @@ $platformTools=Join-Path $runtime 'platform-tools'
 $rgHome=Join-Path $runtime 'ripgrep-15.1.0-x86_64-pc-windows-msvc'
 if(((& (Join-Path $platformTools 'adb.exe') version) -join "`n") -notmatch '37\.0\.1-15733141'){throw 'Pinned ADB runtime mismatch'}
 $packs=Join-Path $PSScriptRoot 'packs';New-Item -ItemType Directory -Force -Path $packs|Out-Null
-$manifest=@{format=1;buildId='0.1.0-native-packs.5';sources=$components;packs=@()}
+$manifest=@{format=1;buildId='0.1.0-native-packs.7';sources=$components;packs=@()}
 foreach($module in @('system','mobile')){
  $stage=Join-Path $build $module;New-Item -ItemType Directory $stage|Out-Null
  if($module -eq 'system'){
@@ -45,7 +48,14 @@ foreach($module in @('system','mobile')){
   foreach($name in @('u2-server-LICENSE','u2-server-NOTICE','mobile-mcp-LICENSE')){
    Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('licenses/'+$name)) -Destination (Join-Path $stage ('licenses/'+$name))
   }
-  $version='1.0.17-native.6'
+  # Pin the staged bytes too: the input directory may be a shared build cache.
+  $helper=Join-Path $stage 'helper'
+  $notices=Join-Path $stage 'licenses'
+  Copy-Item -LiteralPath $phoneRg -Destination $helper
+  Copy-Item -LiteralPath $phoneNotices -Destination $notices
+  $null=Require-Hash $phone.artifact $phone.sha256 $helper
+  $null=Require-Hash $phone.noticeFile $phone.noticeSha256 $notices
+  $version='1.0.17-native.8'
  }
  $files=@{};Get-ChildItem -LiteralPath $stage -Recurse -File|ForEach-Object{
   if($_.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Pack contains a reparse point'}

@@ -12,12 +12,33 @@
   "runtime": {
     "adb": "37.0.1",
     "ripgrep": "15.1.0",
+    "phone-rg": "15.1.0-maxa.2",
     "u2-jar": "0.4.0-maxa.3"
   },
   "runtimeSources": {
     "ripgrep": {
       "url": "https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/ripgrep-15.1.0-x86_64-pc-windows-msvc.zip",
       "sha256": "124510b94b6baa3380d051fdf4650eaa80a302c876d611e9dba0b2e18d87493a"
+    },
+    "phone-rg": {
+      "repository": "https://github.com/BurntSushi/ripgrep",
+      "commit": "af60c2de9d85e7f3d81c78601669468cf02dabab",
+      "version": "15.1.0",
+      "url": "https://static.crates.io/crates/ripgrep/ripgrep-15.1.0.crate",
+      "sourceSha256": "f388c4955f85477c28a8667355819844a06614b083c23517f0e86bd1d6d82b73",
+      "lockSha256": "599e09b6cf0bcd55c616b2bb5e50b0e4b327948657d7d01665d6a073f3fbd89e",
+      "target": "aarch64-linux-android",
+      "api": 30,
+      "rust": "1.92.0",
+      "ndkUrl": "https://dl.google.com/android/repository/android-ndk-r28c-linux.zip",
+      "ndkSha256": "dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f",
+      "buildScript": "scripts/build-phone-rg.sh",
+      "changes": "Static Bionic, default Rust regex engine only. Link src-tauri/src/mobile/search/guard.c to pin the phone root and refuse links and restricted storage.",
+      "license": "MIT OR Unlicense",
+      "artifact": "phone-rg-15.1.0-maxa.2-aarch64-linux-android",
+      "sha256": "bee8ad01e36e17c6a2119672ad9513d21d1082142f1f4447001e1797ff39e4c7",
+      "noticeFile": "phone-rg-15.1.0-maxa.2-NOTICES.txt",
+      "noticeSha256": "c1052632d4f6e5e19a9bfda51aac3b8c5c2d3e1961b59e2e5a800e524a6ecdcc"
     },
     "adb": {
       "url": "https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip",

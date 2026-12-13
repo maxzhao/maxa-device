@@ -1,7 +1,7 @@
 use crate::model::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::{path::Path, sync::Mutex};
+use std::{collections::HashMap, path::Path, sync::Mutex};
 
 pub struct Store(pub Mutex<Connection>);
 const RETENTION: u64 = 7 * 86400 * 1000;
@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, name TEXT NOT NULL, toke
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, client TEXT NOT NULL, chat TEXT NOT NULL, request TEXT NOT NULL, state TEXT NOT NULL, code INTEGER, created INTEGER NOT NULL, expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS copy_temps(path TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS phone_copy_temps(physical TEXT NOT NULL, transfer TEXT NOT NULL, path TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(physical,path));
+        CREATE TABLE IF NOT EXISTS phone_aliases(physical_id TEXT PRIMARY KEY, alias TEXT NOT NULL);
         PRAGMA user_version=2;
         UPDATE requests SET state='unknown' WHERE state='running';
         UPDATE jobs SET state='interrupted' WHERE state IN ('queued','running','cancel_requested');").map_err(|e| e.to_string())?;
@@ -58,8 +60,88 @@ CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, name TEXT NOT NULL, toke
         }
         Ok(Self(Mutex::new(db)))
     }
+    pub fn validate_phone_alias(raw: &str) -> Result<Option<String>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.chars().count() > 64 {
+            return Err("Phone alias must be at most 64 characters".into());
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err("Phone alias cannot contain control characters".into());
+        }
+        if trimmed.eq_ignore_ascii_case("local") {
+            return Err("Phone alias cannot be 'local'".into());
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+    pub fn phone_aliases(&self) -> HashMap<String, String> {
+        let db = self.0.lock().unwrap();
+        let mut q = db
+            .prepare("SELECT physical_id, alias FROM phone_aliases")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .filter_map(|x| x.ok())
+            .collect()
+    }
+    pub fn set_phone_alias(&self, physical_id: &str, raw_alias: &str) -> Result<Option<String>> {
+        if !physical_id.starts_with("android:") {
+            return Err("Phone alias requires a verified Android physical ID".into());
+        }
+        let alias = Self::validate_phone_alias(raw_alias)?;
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        if let Some(ref value) = alias {
+            let conflict: Option<String> = tx
+                .query_row(
+                    "SELECT physical_id FROM phone_aliases WHERE lower(alias)=lower(?1) AND physical_id!=?2",
+                    params![value, physical_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if conflict.is_some() {
+                return Err("Phone alias already belongs to another Android device on this host".into());
+            }
+            tx.execute(
+                "INSERT INTO phone_aliases(physical_id, alias) VALUES(?1, ?2) ON CONFLICT(physical_id) DO UPDATE SET alias=excluded.alias",
+                params![physical_id, value],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "DELETE FROM phone_aliases WHERE physical_id=?1",
+                params![physical_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(alias)
+    }
     pub fn copy_temp(&self, path: &Path, add: bool) -> Result<()> {
         self.0.lock().unwrap().execute(if add { "INSERT OR IGNORE INTO copy_temps VALUES(?1)" } else { "DELETE FROM copy_temps WHERE path=?1" },[path.to_str().ok_or("NON_UTF8_COPY_PATH")?]).map_err(|e|e.to_string())?;
+        Ok(())
+    }
+    // Never pass Android paths to the local copy_temps recovery loop. Cleanup is
+    // deferred until a write-authorized connection to this physical phone exists.
+    pub(crate) fn phone_temps(&self, phone: &str) -> Result<Vec<(String, String, String)>> {
+        let db = self.0.lock().unwrap();
+        let mut q = db.prepare("SELECT transfer,path,version FROM phone_copy_temps WHERE physical=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = q.query_map([phone], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+    pub(crate) fn phone_temp(&self, phone: &str, transfer: &str, path: &str, version: Option<&str>) -> Result<()> {
+        let db = self.0.lock().unwrap();
+        let result = match version {
+            Some("partial") => db.execute("INSERT INTO phone_copy_temps VALUES (?1,?2,?3,'partial')", params![phone,transfer,path]),
+            Some(v) => db.execute("UPDATE phone_copy_temps SET version=?4 WHERE physical=?1 AND transfer=?2 AND path=?3", params![phone,transfer,path,v]),
+            None => db.execute("DELETE FROM phone_copy_temps WHERE physical=?1 AND transfer=?2 AND path=?3", params![phone,transfer,path]),
+        }.map_err(|e| e.to_string())?;
+        if result != 1 { return Err("COPY_TEMP_OWNER_MISMATCH".into()); }
         Ok(())
     }
     pub fn preferences(&self) -> Result<crate::preferences::Preferences> {
@@ -326,6 +408,37 @@ mod tests {
             .iter()
             .any(|c| c.id == "revoked" && c.revoked));
         drop(migrated);
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn phone_aliases_persist_validate_and_enforce_host_uniqueness() {
+        let path = std::env::temp_dir().join(format!("maxa-phone-alias-{}.sqlite", id()));
+        let store = Store::open(&path).unwrap();
+        assert!(store.set_phone_alias("unverified:abc", "Pad8").is_err());
+        assert!(store.set_phone_alias("android:aaa", "local").is_err());
+        assert!(store.set_phone_alias("android:aaa", "Pad\n8").is_err());
+        assert!(store.set_phone_alias("android:aaa", &"a".repeat(65)).is_err());
+        assert_eq!(
+            store.set_phone_alias("android:aaa", "  Pad8  ").unwrap(),
+            Some("Pad8".into())
+        );
+        assert!(store.set_phone_alias("android:bbb", "pad8").is_err());
+        assert_eq!(
+            store.set_phone_alias("android:aaa", "pad8").unwrap(),
+            Some("pad8".into())
+        );
+        assert_eq!(
+            store.set_phone_alias("android:bbb", "Phone2").unwrap(),
+            Some("Phone2".into())
+        );
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let aliases = reopened.phone_aliases();
+        assert_eq!(aliases.get("android:aaa").map(String::as_str), Some("pad8"));
+        assert_eq!(aliases.get("android:bbb").map(String::as_str), Some("Phone2"));
+        assert_eq!(reopened.set_phone_alias("android:aaa", "   ").unwrap(), None);
+        assert!(!reopened.phone_aliases().contains_key("android:aaa"));
+        drop(reopened);
         let _ = std::fs::remove_file(path);
     }
     #[test]

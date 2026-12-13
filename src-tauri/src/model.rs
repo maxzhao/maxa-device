@@ -46,10 +46,30 @@ pub struct PhoneInfo {
     pub removed: bool,
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub alias: Option<String>,
     pub transports: Vec<String>,
     pub active_transport: Option<String>,
     pub state: String,
     pub reason: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPairStart {
+    pub session_id: String,
+    pub qr_svg: String,
+    pub expires_at: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPairStatus {
+    pub session_id: String,
+    pub phase: String,
+    pub phone_id: Option<String>,
+    pub phone_name: Option<String>,
+    pub phone_alias: Option<String>,
+    pub error: Option<String>,
+    pub expires_at: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

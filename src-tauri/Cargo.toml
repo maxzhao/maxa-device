@@ -39,6 +39,7 @@ adbutils = { package = "adbutils-rs", version = "=0.1.0", default-features = fal
 quick-xml = "=0.37.5"
 regex = "=1.13.1"
 image = { version = "=0.25.9", default-features = false, features = ["png", "jpeg"] }
+qrcode = { version = "=0.15.0", default-features = false, features = ["svg"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

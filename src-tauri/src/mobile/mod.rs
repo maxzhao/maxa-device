@@ -2,6 +2,8 @@
 pub(crate) mod hierarchy;
 mod location;
 mod orientation;
+pub(crate) mod fs;
+pub(crate) mod search;
 pub(crate) mod tools;
 pub(crate) mod transport;
 use crate::model::Result;

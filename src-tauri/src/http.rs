@@ -125,8 +125,21 @@ async fn copy_download(
     Path((id, index)): Path<(String, usize)>,
     headers: HeaderMap,
 ) -> Response {
+    let (client, chat) = match copy_owner(&app, &headers) {
+        Ok(owner) => owner,
+        Err(e) => return error(e),
+    };
+    if crate::phone_copy::is_phone(&id) {
+        return match app
+            .phone_copies
+            .download(&app, &client.id, &chat, &id, index)
+            .await
+        {
+            Ok(body) => ([("content-type", "application/octet-stream")], body).into_response(),
+            Err(e) => error(e),
+        };
+    }
     let prepared = async {
-        let (client, chat) = copy_owner(&app, &headers)?;
         app.modules.ready("system").await?;
         let session = app.transfers.get(&client.id, &chat, &id)?;
         let source = session.source(&app.files, index)?;
@@ -183,6 +196,12 @@ async fn copy_upload(
     use tokio::io::AsyncWriteExt;
     let result = async {
         let (client, chat) = copy_owner(&app, &headers)?;
+        if crate::phone_copy::is_phone(&id) {
+            return app
+                .phone_copies
+                .upload(&app, &client.id, &chat, &id, index, body)
+                .await;
+        }
         app.modules.ready("system").await?;
         let session = app.transfers.get(&client.id, &chat, &id)?;
         let destination = session.destination(&app.files, &app.store, index)?;
