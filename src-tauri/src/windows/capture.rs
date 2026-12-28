@@ -529,6 +529,328 @@ fn expanded(raw: &str) -> String {
     }
     result
 }
+const PW_RENDERFULLCONTENT: u32 = 2;
+
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, flags: u32) -> i32;
+}
+
+pub fn capture_raw_rect(c: &Coordinator, r: Rect) -> Result<RgbaImage, String> {
+    let _ = super::dpi::use_per_monitor_v2_for_current_thread();
+    super::cua_compat::checked_bgra_byte_len(r.width(), r.height())
+        .ok_or("Capture exceeds 1 GiB BGRA buffer guard")?;
+    c.capture(|| unsafe { Surface::new(r)?.finish() })
+}
+
+/// Capture a single window via PrintWindow(PW_RENDERFULLCONTENT), respecting DPI mismatch scaling.
+fn print_window_rgba(hwnd: HWND, rect: Rect) -> Result<RgbaImage, String> {
+    let _ = super::dpi::use_per_monitor_v2_for_current_thread();
+    let (w, h) = (rect.width(), rect.height());
+    let win_dpi = super::dpi::window_dpi(hwnd);
+    let mon_dpi = super::dpi::monitor_dpi_for_hwnd(hwnd).unwrap_or((96, 96));
+    let (render_w, render_h) = super::cua_compat::scale_logical_dims(w, h, win_dpi, mon_dpi)
+        .unwrap_or((w, h));
+    super::cua_compat::checked_bgra_byte_len(render_w, render_h)
+        .ok_or("PrintWindow capture exceeds 1 GiB BGRA buffer guard")?;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return Err("Cannot capture a minimized window".into());
+        }
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return Err("Screen DC unavailable".into());
+        }
+        let dc = CreateCompatibleDC(screen);
+        if dc.is_null() {
+            ReleaseDC(null_mut(), screen);
+            return Err("Compatible DC unavailable".into());
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: render_w,
+                biHeight: -render_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            },
+            ..std::mem::zeroed()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            return Err("PrintWindow bitmap allocation failed".into());
+        }
+        let old = SelectObject(dc, bitmap);
+        let ok = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT);
+        let raw = std::slice::from_raw_parts(
+            bits as *const u8,
+            (render_w as usize) * (render_h as usize) * 4,
+        );
+        let mut rgba = raw.to_vec();
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), screen);
+        if ok == 0 {
+            return Err("PrintWindow failed".into());
+        }
+        let img = RgbaImage::from_raw(render_w as u32, render_h as u32, rgba)
+            .ok_or("Invalid PrintWindow buffer")?;
+        if render_w != w || render_h != h {
+            Ok(resize(&img, w as u32, h as u32, FilterType::Lanczos3))
+        } else {
+            Ok(img)
+        }
+    }
+}
+
+pub fn print_window_crop_rgba(hwnd: HWND, crop: Rect) -> Result<Vec<u8>, String> {
+    let mut wr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
+        return Err("GetWindowRect failed".into());
+    }
+    let wrect: Rect = wr.into();
+    let img = print_window_rgba(hwnd, wrect)?;
+    let inter = crop.intersect(wrect).ok_or("crop outside window")?;
+    let x = (inter.left - wrect.left).max(0) as u32;
+    let y = (inter.top - wrect.top).max(0) as u32;
+    let cw = (inter.width().max(1) as u32).min(img.width().saturating_sub(x));
+    let ch = (inter.height().max(1) as u32).min(img.height().saturating_sub(y));
+    Ok(image::imageops::crop_imm(&img, x, y, cw, ch).to_image().into_raw())
+}
+
+fn process_started_ms(pid: u32) -> u64 {
+    unsafe {
+        let h = windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            return 0;
+        }
+        let (mut create, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) = (
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+        );
+        let ok = windows_sys::Win32::System::Threading::GetProcessTimes(
+            h,
+            &mut create,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        );
+        CloseHandle(h);
+        if ok == 0 {
+            0
+        } else {
+            ((create.dwHighDateTime as u64) << 32) | create.dwLowDateTime as u64
+        }
+    }
+}
+
+pub fn capture_raw_window(c: &Coordinator, hwnd: HWND) -> Result<(RgbaImage, Rect), String> {
+    let mut hints = super::cua_compat::BlackPrintWindows::new();
+    let (img, rect, _) = capture_raw_window_hinted(c, hwnd, &mut hints)?;
+    Ok((img, rect))
+}
+
+pub fn capture_raw_window_hinted(
+    c: &Coordinator,
+    hwnd: HWND,
+    black_hints: &mut super::cua_compat::BlackPrintWindows,
+) -> Result<(RgbaImage, Rect, &'static str), String> {
+    let _ = super::dpi::use_per_monitor_v2_for_current_thread();
+    c.checkpoint()?;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return Err("STALE_HWND: target window no longer exists".into());
+        }
+        if IsIconic(hwnd) != 0 {
+            return Err("WINDOW_MINIMIZED: cannot capture a minimized window; restore it first".into());
+        }
+    }
+    let mut wr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut wr) } == 0 {
+        return Err("GetWindowRect failed".into());
+    }
+    let rect: Rect = wr.into();
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return Err("Target window has empty bounds".into());
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    let ident = super::cua_compat::WindowIdentity {
+        hwnd: hwnd as usize as u64,
+        pid,
+        process_started: process_started_ms(pid),
+    };
+    let size = (rect.width(), rect.height());
+    let now = std::time::Instant::now();
+    let skip_print = black_hints.contains(ident, size, now);
+    if !skip_print {
+        if let Ok(img) = print_window_rgba(hwnd, rect) {
+            if !super::cua_compat::is_all_black_rgba(img.as_raw()) {
+                return Ok((img, rect, "native-printwindow"));
+            }
+            black_hints.insert(ident, size, now);
+        }
+    }
+    match super::wgc::capture_window_rgba(hwnd as usize) {
+        Ok(img) => Ok((img, rect, "native-wgc")),
+        Err(wgc_err) => {
+            if skip_print {
+                black_hints.forget(ident.hwnd);
+                if let Ok(img) = print_window_rgba(hwnd, rect) {
+                    if !super::cua_compat::is_all_black_rgba(img.as_raw()) {
+                        return Ok((img, rect, "native-printwindow"));
+                    }
+                }
+            }
+            Err(format!("Single-window capture failed (occluded pixels are never spoofed via BitBlt): {wgc_err}"))
+        }
+    }
+}
+
+pub fn capture_window(
+    c: &Coordinator,
+    hwnd: HWND,
+    region: Option<Rect>,
+    tree: &Tree,
+    annotation: bool,
+    grid: Option<[u32; 2]>,
+    cursor: Option<[i32; 2]>,
+    black_hints: &mut super::cua_compat::BlackPrintWindows,
+) -> Result<(Image, Rect, &'static str), String> {
+    let (mut raw, mut rect, backend) = capture_raw_window_hinted(c, hwnd, black_hints)?;
+    if let Some(reg) = region {
+        let inter = reg
+            .intersect(rect)
+            .ok_or("region does not overlap target hwnd bounds")?;
+        let x = (inter.left - rect.left).max(0) as u32;
+        let y = (inter.top - rect.top).max(0) as u32;
+        let cw = (inter.width().max(1) as u32).min(raw.width().saturating_sub(x));
+        let ch = (inter.height().max(1) as u32).min(raw.height().saturating_sub(y));
+        raw = image::imageops::crop_imm(&raw, x, y, cw, ch).to_image();
+        rect = inter;
+    }
+    let img = render_and_encode(c, raw, rect, tree, annotation, grid, cursor)?;
+    Ok((img, rect, backend))
+}
+
+fn render_and_encode(
+    c: &Coordinator,
+    raw: RgbaImage,
+    r: Rect,
+    tree: &Tree,
+    annotation: bool,
+    grid: Option<[u32; 2]>,
+    cursor: Option<[i32; 2]>,
+) -> Result<Image, String> {
+    let mut image = if annotation || grid.is_some() {
+        unsafe {
+            let s = Surface::new_from_image(&raw)?;
+            let font_name: Vec<u16> = "Arial\0".encode_utf16().collect();
+            let font = CreateFontW(
+                -12, 0, 0, 0, 400, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+                ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, font_name.as_ptr(),
+            );
+            let old_font = SelectObject(s.dc, font);
+            if let Some([columns, rows]) = grid {
+                for i in 1..columns.min(r.width().max(1) as u32) {
+                    let x = (i as i64 * r.width() as i64 / columns as i64) as i32;
+                    s.line([x, 0], [x, r.height()], 0xc8c8c8, 1);
+                }
+                for i in 1..rows.min(r.height().max(1) as u32) {
+                    let y = (i as i64 * r.height() as i64 / rows as i64) as i32;
+                    s.line([0, y], [r.width(), y], 0xc8c8c8, 1);
+                }
+            }
+            if annotation {
+                for e in &tree.elements {
+                    if e.interactive {
+                        s.annotation(e, r);
+                    }
+                }
+                if let Some(p) = cursor.filter(|p| r.contains(*p)) {
+                    let x = p[0] - r.left;
+                    let y = p[1] - r.top;
+                    let pen = CreatePen(PS_SOLID, 3, 0xff);
+                    let old = SelectObject(s.dc, pen);
+                    let brush = SelectObject(s.dc, GetStockObject(HOLLOW_BRUSH));
+                    Ellipse(s.dc, x - 15, y - 15, x + 15, y + 15);
+                    SelectObject(s.dc, brush);
+                    SelectObject(s.dc, old);
+                    DeleteObject(pen);
+                    s.line([x - 15, y], [x + 15, y], 0xff, 2);
+                    s.line([x, y - 15], [x, y + 15], 0xff, 2);
+                    s.label("CURSOR", x + 15, y - 15, 0xff);
+                }
+            }
+            SelectObject(s.dc, old_font);
+            DeleteObject(font);
+            s.finish()?
+        }
+    } else {
+        raw
+    };
+    c.checkpoint()?;
+    let scale = (1920.0 / image.width() as f64)
+        .min(1080.0 / image.height() as f64)
+        .min(1.0);
+    if scale < 1.0 {
+        image = resize(
+            &image,
+            ((image.width() as f64 * scale) as u32).max(1),
+            ((image.height() as f64 * scale) as u32).max(1),
+            FilterType::Lanczos3,
+        );
+    }
+    let (width, height) = image.dimensions();
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(Image {
+        bytes: buffer.into_inner(),
+        width,
+        height,
+    })
+}
+
+pub fn render_click_marker(img: &RgbaImage, rel: [i32; 2]) -> Result<Vec<u8>, String> {
+    let mut copy = img.clone();
+    let (w, h) = (copy.width() as i32, copy.height() as i32);
+    for dy in -12..=12i32 {
+        for dx in -12..=12i32 {
+            let d2 = dx * dx + dy * dy;
+            if (81..=144).contains(&d2) || (dx == 0 && dy.abs() <= 6) || (dy == 0 && dx.abs() <= 6) {
+                let x = rel[0] + dx;
+                let y = rel[1] + dy;
+                if x >= 0 && y >= 0 && x < w && y < h {
+                    copy.put_pixel(x as u32, y as u32, image::Rgba([255, 48, 48, 255]));
+                }
+            }
+        }
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    copy.write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 pub fn save(bytes: &[u8], raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() {

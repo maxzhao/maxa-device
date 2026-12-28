@@ -34,7 +34,7 @@ mod tests {
     fn frozen_catalogs_preserve_live_revisions() {
         let revisions: Value =
             serde_json::from_str(include_str!("catalogs/revisions.json")).unwrap();
-        for (module, count) in [("windows", 14), ("mobile", 30)] {
+        for (module, count) in [("windows", 17), ("mobile", 30)] {
             let tools = catalog(module).unwrap();
             assert_eq!(tools.as_array().unwrap().len(), count);
             assert_eq!(

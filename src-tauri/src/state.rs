@@ -848,6 +848,14 @@ impl AppState {
                 .await;
             if activity.module == "mobile" {
                 self.recordings.lock().await.remove(&activity.resource);
+            } else if activity.module == "windows" {
+                let mut recs = self.recordings.lock().await;
+                if recs
+                    .get("windows:desktop")
+                    .is_some_and(|r| r.files.client == activity.client_id && r.files.chat == activity.chat_id)
+                {
+                    recs.remove("windows:desktop");
+                }
             }
         }
     }
@@ -1510,6 +1518,67 @@ impl AppState {
                 if !windows_tool(name) {
                     return Err("tool not public".into());
                 }
+                if name == "Clipboard"
+                    && args["mode"].as_str() == Some("get")
+                    && (args["include_image"] == true
+                        || args["include_image"]
+                            .as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")))
+                {
+                    let dir = self.data.join("staging").join(id());
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let stage = dir.join("clipboard.png");
+                    outgoing["_maxaArtifactStage"] = json!(stage);
+                    staged = Some(Arc::new(McpFiles {
+                        dir,
+                        outputs: Vec::new(),
+                        private_outputs: vec![stage],
+                        client: client.id.clone(),
+                        chat: call.chat_id.clone(),
+                    }));
+                }
+                if name == "Recording" && matches!(args["mode"].as_str(), Some("start" | "stop")) {
+                    let key = "windows:desktop".to_string();
+                    if args["mode"].as_str() == Some("start")
+                        && args["output_dir"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .is_none()
+                    {
+                        let dir = self.data.join("staging").join(id());
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        let mp4 = dir.join("recording.mp4");
+                        outgoing["_maxaRecordingStage"] = json!(dir);
+                        let mut private_outputs = Vec::new();
+                        if args["record_video"] == true
+                            || args["record_video"]
+                                .as_str()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                        {
+                            private_outputs.push(mp4);
+                        }
+                        staged = Some(Arc::new(McpFiles {
+                            dir,
+                            outputs: Vec::new(),
+                            private_outputs,
+                            client: client.id.clone(),
+                            chat: call.chat_id.clone(),
+                        }));
+                        recording_key = Some(key);
+                    } else if args["mode"].as_str() == Some("stop") {
+                        let recordings = self.recordings.lock().await;
+                        if let Some(recording) = recordings.get(&key) {
+                            if recording.files.client != client.id
+                                || recording.files.chat != call.chat_id
+                            {
+                                return Err("PERMISSION_DENIED: recording owner".into());
+                            }
+                            staged = Some(recording.files.clone());
+                            recording_key = Some(key);
+                            stopping_recording = true;
+                        }
+                    }
+                }
                 if name != "ControlStatus" {
                     control = Some(
                         self.acquire(
@@ -1763,12 +1832,16 @@ impl AppState {
             if let Some(key) = recording_key {
                 if stopping_recording {
                     let activities = self.activities.lock().await;
-                    let still_owned = activities.iter().any(|l| {
-                        l.module == "mobile"
-                            && l.resource == key
-                            && l.client_id == client.id
-                            && l.chat_id == call.chat_id
-                    });
+                    let still_owned = if key == "windows:desktop" {
+                        true
+                    } else {
+                        activities.iter().any(|l| {
+                            l.module == "mobile"
+                                && l.resource == key
+                                && l.client_id == client.id
+                                && l.chat_id == call.chat_id
+                        })
+                    };
                     let mut recordings = self.recordings.lock().await;
                     let retained = recordings
                         .get_mut(&key)
@@ -1780,7 +1853,9 @@ impl AppState {
                             if result.get("error").is_none() && result["result"]["isError"] != true
                             {
                                 recording.retrieved = true;
-                                self.finish_mcp_files(&files, client, &mut result, true);
+                                if !files.private_outputs.is_empty() || !files.outputs.is_empty() {
+                                    self.finish_mcp_files(&files, client, &mut result, true);
+                                }
                                 if result.get("error").is_none()
                                     && result["result"]["isError"] != true
                                 {
@@ -1820,12 +1895,16 @@ impl AppState {
                         .collect::<Vec<_>>();
                     replace_result_paths(&mut result, &replacements);
                     let activities = self.activities.lock().await;
-                    let still_owned = activities.iter().any(|l| {
-                        l.module == "mobile"
-                            && l.resource == key
-                            && l.client_id == client.id
-                            && l.chat_id == call.chat_id
-                    });
+                    let still_owned = if key == "windows:desktop" {
+                        true
+                    } else {
+                        activities.iter().any(|l| {
+                            l.module == "mobile"
+                                && l.resource == key
+                                && l.client_id == client.id
+                                && l.chat_id == call.chat_id
+                        })
+                    };
                     if active
                         && still_owned
                         && !control.as_ref().unwrap().load(Ordering::SeqCst)
@@ -1846,7 +1925,10 @@ impl AppState {
                     }
                     drop(activities);
                 }
-            } else {
+            } else if !(module == "windows"
+                && message["params"]["name"] == "Clipboard"
+                && files.private_outputs.iter().all(|p| !p.exists()))
+            {
                 self.finish_mcp_files(&files, client, &mut result, active);
             }
         }
@@ -2225,7 +2307,6 @@ fn windows_tool(n: &str) -> bool {
             | "Type"
             | "Shortcut"
             | "Scroll"
-            | "Drag"
             | "Move"
             | "Wait"
             | "App"
@@ -2234,6 +2315,9 @@ fn windows_tool(n: &str) -> bool {
             | "MultiSelect"
             | "MultiEdit"
             | "Window"
+            | "Batch"
+            | "Menu"
+            | "Recording"
     )
 }
 fn mobile_tool(n: &str) -> bool {

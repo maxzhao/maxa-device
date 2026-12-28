@@ -74,17 +74,17 @@
     }
   },
   "android": {
-    "version": "0.1.1",
+    "version": "0.2.0",
     "agent": {
       "target": "aarch64-linux-android",
       "build": "android/agent/build.sh",
       "license": "Apache-2.0"
     },
     "companion": {
-      "file": "android/maxa-device-companion-0.1.1.apk",
-      "version": "0.1.1",
+      "file": "android/maxa-device-companion-0.2.0.apk",
+      "version": "0.2.0",
       "license": "GPL-3.0-only",
-      "correspondingSource": "android/maxa-device-companion-0.1.1-source.tar.gz",
+      "correspondingSource": "android/maxa-device-companion-0.2.0-source.tar.gz",
       "buildManifest": "src-tauri build.rs writes companion-manifest.json in OUT_DIR and embeds the exact APK SHA256 in MAXA_COMPANION_MANIFEST"
     },
     "external": [

@@ -64,13 +64,15 @@ pub struct Tree {
     pub elements: Vec<Element>,
     pub truncated: bool,
     pub notes: Vec<String>,
+    pub allow_occluded: bool,
     emitted: usize,
     visited: usize,
     window: usize,
 }
 impl Tree {
     pub fn add(&mut self, e: Element) -> Option<usize> {
-        if self.window != 0
+        if !self.allow_occluded
+            && self.window != 0
             && e.bounds
                 .is_some_and(|r| !super::visibility::point(self.window as _, r.center()))
         {
@@ -309,8 +311,8 @@ impl Tree {
             if offscreen {
                 continue;
             }
-            let can_emit = (!use_dom || is_dom)
-                && bounds.is_some_and(|r| super::visibility::point(hwnd.0 as _, r.center()))
+        let can_emit = (!use_dom || is_dom)
+                && bounds.is_some_and(|r| self.allow_occluded || super::visibility::point(hwnd.0 as _, r.center()))
                 && control
                 && enabled;
             let role = cached_int(&e, UIA_LegacyIAccessibleRolePropertyId).unwrap_or(-1);

@@ -13,7 +13,7 @@ Maxa Device's own code is licensed under Apache-2.0. Dependencies retain their o
 | Android Debug Bridge | Platform Tools 37.0.1, official Windows archive | Only unchanged `adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`, `NOTICE.txt`, and `source.properties`; upstream URL and archive SHA-256 in `components.json` |
 | Android helper | uiautomator-server-jar 0.4.0, local build `0.4.0-maxa.3`, MIT | `licenses/u2-server-LICENSE`, `licenses/u2-server-NOTICE`, upstream commit and hashes, patches and reproducible build inputs in `vendor/u2-server/` |
 | Vendored adbutils-rs | 0.1.0 with documented local changes, MIT | `src-tauri/vendor/adbutils-rs/LICENSE` and `MAXA_UPSTREAM.json`; source also included in the dependency-source archive |
-| Ported automation implementations | Windows-MCP (MIT), Mobile-MCP (Apache-2.0) | Original attribution/license files in `licenses/` |
+| Ported automation implementations | Windows-MCP (MIT), Mobile-MCP (Apache-2.0), Cua Driver `0.87.0` (`ad1db71136ee4dcdf7e3e1b9b1ba4393582befe5`, MIT) | Original attribution/license files in `licenses/` (`licenses/cua-driver-LICENSE`, `licenses/cua-driver-MAXA_UPSTREAM.json`) |
 
 The Mobile pack deliberately excludes `fastboot`, `mke2fs`, F2FS tools, SQLite tools, and `libwinpthread`. They are not required by the App and are not redistributed. Google's complete aggregate `NOTICE.txt` is retained unmodified; notices for omitted tools are not a claim that those tools ship in this product. The included ADB binaries import only the two bundled ADB libraries and Windows system libraries.
 

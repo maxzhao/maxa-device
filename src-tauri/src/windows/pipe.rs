@@ -191,7 +191,22 @@ impl Client {
             }
             let (tx, rx) = oneshot::channel();
             self.pending.lock().await.insert(id, tx);
-            if let Err(e) = Self::write(&mut input, json!({"type":"call","id":id,"generation":id,"tool":message["params"]["name"],"arguments":message["params"]["arguments"],"owner":message["_maxaOwner"],"epoch":message["_maxaEpoch"],"operation":message["_maxaOperation"]})).await {
+            let mut frame = json!({
+                "type": "call",
+                "id": id,
+                "generation": id,
+                "tool": message["params"]["name"],
+                "arguments": message["params"]["arguments"],
+                "owner": message["_maxaOwner"],
+                "epoch": message["_maxaEpoch"],
+                "operation": message["_maxaOperation"],
+            });
+            for k in ["_maxaArtifactStage", "_maxaRecordingStage"] {
+                if let Some(v) = message.get(k) {
+                    frame[k] = v.clone();
+                }
+            }
+            if let Err(e) = Self::write(&mut input, frame).await {
                 self.pending.lock().await.remove(&id);
                 return Err(e);
             }

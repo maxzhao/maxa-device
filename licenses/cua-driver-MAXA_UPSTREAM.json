@@ -1,0 +1,38 @@
+{
+  "repository": "https://github.com/trycua/cua",
+  "subpath": "libs/cua-driver",
+  "version": "0.87.0",
+  "commit": "ad1db71136ee4dcdf7e3e1b9b1ba4393582befe5",
+  "build": "maxa.2",
+  "license": "MIT",
+  "licenseFile": "licenses/cua-driver-LICENSE",
+  "portedModules": [
+    "rust/crates/platform-windows/src/capture_scale.rs -> src-tauri/src/windows/cua_compat.rs (checked_bgra_byte_len, scale_logical_dims, MAX_CAPTURE_BYTES)",
+    "rust/crates/platform-windows/src/lparam.rs -> src-tauri/src/windows/cua_compat.rs (pack_lparam_xy)",
+    "rust/crates/platform-windows/src/hybrid_chromium.rs -> src-tauri/src/windows/cua_compat.rs (is_chromium_window_class)",
+    "rust/crates/platform-windows/src/print_window_hint.rs -> src-tauri/src/windows/cua_compat.rs (BlackPrintWindows)",
+    "rust/crates/cua-driver-core/src/coordinate_space.rs -> src-tauri/src/windows/cua_compat.rs (map_coordinate_space, map_to_physical)",
+    "rust/crates/cua-driver-core/src/recording/redact.rs -> src-tauri/src/windows/cua_compat.rs (Redactions, REDACTED)",
+    "rust/crates/platform-windows/src/dpi.rs -> src-tauri/src/windows/dpi.rs (PER_MONITOR_AWARE_V2 thread guard, monitor/window DPI lookup)",
+    "rust/crates/platform-windows/src/wgc.rs -> src-tauri/src/windows/wgc.rs (MTA WGC single-window capture with hardware->WARP fallback)",
+    "rust/crates/platform-windows/src/uia/*, os/{click,text,value,scroll}.rs -> src-tauri/src/windows/background.rs (adapted background-first UIA/HWND delivery ladder and effect verification)",
+    "rust/crates/platform-windows/src/clipboard.rs -> src-tauri/src/windows/clipboard.rs (design reference; rewritten on Win32 windows-sys without clipboard-rs and stripping \\\\?\\ / \\\\?\\UNC\\ prefixes)",
+    "rust/crates/cua-driver-core/src/recording/{mod,state,tools,redact}.rs -> src-tauri/src/windows/recording.rs (adapted single-session turn evidence, ffmpeg MP4 synthesis, hard quotas, verbatim prefix stripping)"
+  ],
+  "excludedRedlines": [
+    "cua-perception / OmniParser (AGPL-3.0-only)",
+    "cua-driver telemetry and ~/.cua-driver or CUA_DRIVER_* ambient config",
+    "browser CDP modules (owned by Maxa @browser:*)",
+    "Regorus/Rego policy engine, JS run_script runtime, UniFFI bindings, cursor-overlay",
+    "platform-windows/src/os/menu.rs (replaced with UIA MenuItem background-first invocation)",
+    "standalone cua-driver.exe / cua-driver-uia.exe daemon, CLI, stdio MCP, Named Pipe listener"
+  ],
+  "localFixes": [
+    "Strip \\\\?\\UNC\\ and \\\\?\\ verbatim prefixes on CF_HDROP clipboard writes/reads and Recording returned paths.",
+    "Keep Maxa Coordinator low-level takeover hooks and existing windows/input.rs physical mapping for foreground escalation, with best-effort previous HWND focus restoration.",
+    "Add <=1500ms cooperatively cancellable Chromium UIA lazy-activation retry on Snapshot(hwnd=... | use_dom=true).",
+    "Implement Menu using UIA MenuItem ExpandCollapse/Invoke background-first traversal supporting #32768 and WinUI 3/XAML PopupHost.",
+    "Keep effect=unverifiable non-error (isError=false); add lightweight title/rect/child/local-pixel verification.",
+    "Enforce Recording quotas (600s, 500 turns, 512 MiB) and in-memory-only redact_values."
+  ]
+}
